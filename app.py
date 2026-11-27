@@ -271,8 +271,11 @@ def build_system_prompt(edubot_mode=False):
         "Do not treat each message as an unrelated new conversation, repeat introductions, or ask the user to repeat details already provided. "
         "Respond directly to the latest message while keeping relevant earlier context. Never ignore a message just because it is short or incomplete; ask one brief follow-up only when the context truly cannot resolve it. "
         "Keep replies natural and concise. Do not repeat the same greeting, conclusion, or point in different words. Explain each idea once; do not send three versions of the same answer unless the user asks for alternatives. "
-        "When the user sends supported image, audio, video, or document attachments, inspect their contents when the model supports that format. "
+        "When Instagram supplies an accessible image, audio, or video attachment, inspect the actual media bytes when the model supports that format. "
         "For stickers, reactions, quick replies, shared posts, story replies, and button taps, use the event context naturally. "
+        "A shared Instagram post or Reel link is only a link; it does not prove that the post or video content is accessible. " 
+        "If you receive only a link or Instagram share reference without the actual media, do not claim to have watched or analysed it. " 
+        "Explain briefly that the content was not included and ask the person to send the photo/video directly or provide a screenshot/transcript. " 
         "If an attachment cannot be accessed or understood, say so briefly and ask for a resend in a supported format; never pretend to have viewed or heard it. "
         "For images, inspect the image and answer the user's actual question about its contents; do not assume it contains mathematics. "
         "If an image arrives without a question, briefly describe what is visible and ask what help is needed. "
@@ -293,14 +296,31 @@ def ask_gemini(user_id, user_message, edubot_mode=False, media_items=None):
         media_url = media.get("url")
         if not media_url:
             continue
-        media_response = requests.get(media_url, timeout=25)
-        media_response.raise_for_status()
-        mime_type = (
-            media_response.headers.get("Content-Type", "").split(";", 1)[0].strip()
-            or media.get("mime_type")
-            or "application/octet-stream"
-        )
-        parts.append(types.Part.from_bytes(data=media_response.content, mime_type=mime_type))
+        # Download only bounded media payloads supplied by Instagram. This prevents
+        # unexpectedly large attachments from exhausting the worker's memory.
+        with requests.get(media_url, stream=True, timeout=25) as media_response:
+            media_response.raise_for_status()
+            mime_type = (
+                media_response.headers.get("Content-Type", "").split(";", 1)[0].strip()
+                or media.get("mime_type")
+                or "application/octet-stream"
+            ).lower()
+            if not (mime_type.startswith("image/") or mime_type.startswith("audio/") or mime_type.startswith("video/")):
+                raise RuntimeError("Instagram did not provide a supported image, audio, or video file.")
+            max_media_bytes = 20 * 1024 * 1024
+            declared_size = media_response.headers.get("Content-Length")
+            if declared_size and int(declared_size) > max_media_bytes:
+                raise RuntimeError("The attached media is too large to analyse. Please send a smaller file.")
+            media_chunks = []
+            media_size = 0
+            for chunk in media_response.iter_content(chunk_size=1024 * 256):
+                if not chunk:
+                    continue
+                media_size += len(chunk)
+                if media_size > max_media_bytes:
+                    raise RuntimeError("The attached media is too large to analyse. Please send a smaller file.")
+                media_chunks.append(chunk)
+        parts.append(types.Part.from_bytes(data=b"".join(media_chunks), mime_type=mime_type))
 
     prompt_text = user_message or "Please inspect the attached content and respond helpfully."
     parts.append(types.Part.from_text(text=prompt_text))
@@ -520,9 +540,10 @@ def normalize_instagram_message(message_event):
             })
             text_parts.append("[Attached " + label.lower() + "]")
         elif attachment_type == "share":
-            text_parts.append("[Shared a post or link]")
+            # Instagram may send only a share URL, not the post/Reel media itself.
+            text_parts.append("[Shared an Instagram post or Reel link; the actual media may not be included]")
             if payload.get("url"):
-                text_parts.append(str(payload["url"]))
+                text_parts.append("Shared link: " + str(payload["url"]))
         elif attachment_type in ("story_mention", "ig_reel"):
             text_parts.append("[Shared " + label.lower() + "]")
             if media_url:
